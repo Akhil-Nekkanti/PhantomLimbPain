@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plp-eeg"
+version = "0.1.0"
+description = "Predicting phantom limb pain from resting-state EEG (CS 184A/284A project, OpenNeuro ds006921)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pandas>=2.1",
+    "scikit-learn>=1.4",
+    "matplotlib>=3.8",
+    "mne>=1.7",
+    "mne-bids>=0.15",
+    "pymatreader>=0.0.32",  # needed by MNE for some EEGLAB .set files
+    "openneuro-py>=2024.2",
+]
+
+[project.optional-dependencies]
+nn = ["torch>=2.3"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+plp = "plp_eeg.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::RuntimeWarning", "ignore::FutureWarning"]
