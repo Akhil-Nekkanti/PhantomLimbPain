@@ -50,12 +50,17 @@ def channel_regions(info: mne.Info) -> list[str | None]:
 def _run_ica(raw: mne.io.BaseRaw, cfg: PreprocConfig) -> None:
     """Remove eye and muscle components in place."""
     n_comp = min(cfg.ica_components, len(raw.ch_names) - 1)
-    ica = mne.preprocessing.ICA(n_components=n_comp, random_state=SEED, max_iter=500)
-    ica.fit(raw, verbose="ERROR")
+    ica = mne.preprocessing.ICA(n_components=n_comp, rng=SEED, max_iter=500)
+    ica.fit(raw, picks="eeg", verbose="ERROR")
     bad: set[int] = set()
-    proxies = [ch for ch in _FRONTAL_EOG_PROXIES if ch in raw.ch_names]
-    if proxies:
-        eog_idx, _ = ica.find_bads_eog(raw, ch_name=proxies, verbose="ERROR")
+    # Prefer real EOG channels (128-channel sessions have them); otherwise use
+    # frontal EEG channels as a stand-in. Names are upper case in this dataset.
+    eog_chs = [raw.ch_names[i] for i in mne.pick_types(raw.info, eog=True)]
+    if not eog_chs:
+        wanted = {name.upper() for name in _FRONTAL_EOG_PROXIES}
+        eog_chs = [ch for ch in raw.ch_names if ch.upper() in wanted]
+    if eog_chs:
+        eog_idx, _ = ica.find_bads_eog(raw, ch_name=eog_chs, verbose="ERROR")
         bad.update(eog_idx)
     try:
         muscle_idx, _ = ica.find_bads_muscle(raw, verbose="ERROR")
@@ -63,19 +68,21 @@ def _run_ica(raw: mne.io.BaseRaw, cfg: PreprocConfig) -> None:
     except Exception as err:  # needs channel positions; skip if unavailable
         log.warning("Muscle component detection skipped: %s", err)
     ica.exclude = sorted(int(i) for i in bad)
+    log.info("  ICA: removing %d of %d components", len(ica.exclude), n_comp)
     ica.apply(raw, verbose="ERROR")
 
 
 def preprocess_raw(raw: mne.io.BaseRaw, cfg: PreprocConfig = PreprocConfig()) -> mne.Epochs:
     """Filter, resample, re-reference, optionally run ICA, and cut into epochs."""
     raw = raw.copy().load_data(verbose="ERROR")
-    raw.pick("eeg")
-    raw.filter(cfg.l_freq, cfg.h_freq, verbose="ERROR")
+    raw.pick(["eeg", "eog"])  # EOG is kept only to help ICA find eye components
+    raw.filter(cfg.l_freq, cfg.h_freq, picks=["eeg", "eog"], verbose="ERROR")
     if raw.info["sfreq"] > cfg.sfreq:
         raw.resample(cfg.sfreq, verbose="ERROR")
     raw.set_eeg_reference("average", verbose="ERROR")
     if cfg.ica:
         _run_ica(raw, cfg)
+    raw.pick("eeg")
     epochs = mne.make_fixed_length_epochs(
         raw, duration=cfg.epoch_sec, preload=True, verbose="ERROR"
     )

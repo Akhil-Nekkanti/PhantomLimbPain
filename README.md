@@ -76,8 +76,19 @@ results/       CSVs and figures (git-ignored)
 ## Status
 
 The tests cover features, cross-validation, permutation testing and
-preprocessing on synthetic signals. Loading the real recordings
-(`data.read_recording`) has not been run against the downloaded dataset yet.
+preprocessing on synthetic signals. `plp download` and `plp features` (with
+and without ICA) have been run on two real subjects (10 and 15, 11
+recordings); the full dataset (about 50 GB by estimate) has not been processed
+and no real results exist yet.
+
+Known points to revisit:
+
+- Some subjects have two sessions (64 channels in one, 128 in the other), so
+  recordings per subject vary.
+- No bad-channel detection yet; a noisy channel makes the 150 µV epoch
+  rejection drop many epochs.
+- ICA muscle detection uses MNE defaults and sometimes removes many of the 20
+  components; the threshold needs checking.
 
 Not done yet: the pain-severity stretch goal
 (`phenotype/pain-questionnaire_sessions.tsv`), feature-importance plots, and
