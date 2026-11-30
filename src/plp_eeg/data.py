@@ -21,8 +21,14 @@ _FNAME = re.compile(
 )
 
 
-def download(root: Path = BIDS_ROOT, subjects: list[str] | None = None) -> None:
-    """Download the dataset (or only some subjects) from OpenNeuro."""
+def download(
+    root: Path = BIDS_ROOT, subjects: list[str] | None = None, jobs: int = 5
+) -> None:
+    """Download the dataset (or only some subjects) from OpenNeuro.
+
+    ``jobs`` is the number of files fetched at once. Files already on disk
+    are skipped, so an interrupted download can simply be rerun.
+    """
     import openneuro
 
     include = None
@@ -31,7 +37,11 @@ def download(root: Path = BIDS_ROOT, subjects: list[str] | None = None) -> None:
         include += [f"sub-{s}" for s in subjects]
     root.mkdir(parents=True, exist_ok=True)
     openneuro.download(
-        dataset=DATASET_ID, tag=DATASET_TAG, target_dir=root, include=include
+        dataset=DATASET_ID,
+        tag=DATASET_TAG,
+        target_dir=root,
+        include=include,
+        max_concurrent_downloads=jobs,
     )
 
 

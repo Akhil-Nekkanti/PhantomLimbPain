@@ -15,7 +15,8 @@ from sklearn.base import clone
 from sklearn.metrics import balanced_accuracy_score, roc_auc_score
 from sklearn.model_selection import GridSearchCV, LeaveOneGroupOut, StratifiedGroupKFold
 
-from .config import META_COLS, SEED
+from .config import CAP_SPLIT, META_COLS, SEED
+from .features import feature_set
 from .models import make_pipeline
 
 # task name -> (label column, optional filter on participants)
@@ -31,17 +32,49 @@ def build_dataset(
     participants: pd.DataFrame,
     task: str,
     condition: str = "both",
+    average_subjects: bool = False,
+    cap: str = "all",
+    feature_sets: list[str] | None = None,
+    max_rows_per_subject: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
-    """Return X, y, groups (subject per row) and feature names for a task."""
+    """Return X, y, groups (subject per row) and feature names for a task.
+
+    ``feature_sets`` picks from band/asym/ratio/conn (default: all present).
+    ``max_rows_per_subject`` randomly keeps at most that many rows per subject,
+    which limits how much heavily recorded subjects weigh in training.
+
+    ``cap`` ("all", "64" or "128") keeps only recordings from one cap type.
+    Most 64-channel recordings come from the PLP group, so cap type is a
+    possible shortcut for the classifier; "128" is the check for that.
+
+    Subjects have between 1 and 14 recordings. With ``average_subjects`` each
+    subject is reduced to one row (the mean of their recordings), so subjects
+    with many recordings do not dominate training.
+    """
     label_col, query = TASKS[task]
     features = features.assign(subject=features["subject"].astype(str))
     if condition != "both":
         features = features[features["task"].str.upper() == condition.upper()]
+    if cap != "all":
+        is_128 = features["n_channels_raw"] >= CAP_SPLIT
+        features = features[is_128 if cap == "128" else ~is_128]
     people = participants.query(query) if query else participants
     features = features[features["subject"].isin(people.index)]
     if features.empty:
         raise ValueError(f"No rows left for task={task!r}, condition={condition!r}")
     feature_names = [c for c in features.columns if c not in META_COLS]
+    if feature_sets:
+        feature_names = [c for c in feature_names if feature_set(c) in feature_sets]
+    # Columns that are empty for every row (e.g. connectivity in an epoch-level
+    # table) cannot be imputed, so they are left out.
+    feature_names = [c for c in feature_names if features[c].notna().any()]
+    if not feature_names:
+        raise ValueError(f"No features left for feature_sets={feature_sets!r}")
+    if max_rows_per_subject:
+        shuffled = features.sample(frac=1.0, random_state=SEED)
+        features = shuffled.groupby("subject").head(max_rows_per_subject).sort_index()
+    if average_subjects:
+        features = features.groupby("subject", sort=True)[feature_names].mean().reset_index()
     X = features[feature_names].to_numpy(dtype=float)
     groups = features["subject"].to_numpy()
     y = people.loc[groups, label_col].to_numpy(dtype=int)
@@ -104,25 +137,100 @@ def _positive_score(model, X) -> np.ndarray:
 
 
 def permutation_test(
-    estimator, X, y, groups, n_permutations: int = 200, seed: int = SEED
-) -> tuple[float, np.ndarray]:
-    """p-value for balanced accuracy under shuffled subject labels.
+    estimator,
+    X,
+    y,
+    groups,
+    n_permutations: int = 200,
+    param_grid: dict | None = None,
+    observed: CVResult | None = None,
+    seed: int = SEED,
+    n_jobs: int = 1,
+) -> dict:
+    """Null distribution of the LOSO scores under shuffled subject labels.
 
     Labels are shuffled between subjects (every row of a subject keeps one
-    label), and the full LOSO loop is rerun each time. No tuning is done here
-    to keep the runtime reasonable.
+    label) and the whole procedure, tuning included when ``param_grid`` is
+    given, is rerun each time. ``observed`` must come from that same procedure;
+    it is computed here if not passed.
+
+    The null matters beyond the p-value: pooled leave-one-subject-out scores
+    are biased below 0.5 (taking a subject out shifts the training set away
+    from their class), so on pure noise the AUC averages roughly 0.44-0.47
+    for this design. Scores should be read against ``null_*_mean``, not 0.5.
     """
+    from joblib import Parallel, delayed
+
     rng = np.random.default_rng(seed)
-    observed = loso_cv(estimator, X, y, groups).balanced_accuracy
+    if observed is None:
+        observed = loso_cv(estimator, X, y, groups, param_grid)
     subjects, first_row = np.unique(groups, return_index=True)
     subject_labels = y[first_row]
-    null = np.empty(n_permutations)
-    for i in range(n_permutations):
+    shuffles = []
+    for _ in range(n_permutations):
         shuffled = dict(zip(subjects, rng.permutation(subject_labels)))
-        y_perm = np.array([shuffled[g] for g in groups])
-        null[i] = loso_cv(estimator, X, y_perm, groups).balanced_accuracy
-    p_value = (1 + np.sum(null >= observed)) / (1 + n_permutations)
-    return float(p_value), null
+        shuffles.append(np.array([shuffled[g] for g in groups]))
+
+    def one(y_perm: np.ndarray) -> tuple[float, float]:
+        result = loso_cv(estimator, X, y_perm, groups, param_grid)
+        return result.balanced_accuracy, result.roc_auc
+
+    null = np.array(Parallel(n_jobs=n_jobs)(delayed(one)(y_perm) for y_perm in shuffles))
+    null_ba, null_auc = null[:, 0], null[:, 1]
+
+    def p_value(null_scores: np.ndarray, score: float) -> float:
+        return float((1 + np.sum(null_scores >= score)) / (1 + n_permutations))
+
+    return {
+        "p_value": p_value(null_ba, observed.balanced_accuracy),
+        "p_value_auc": p_value(null_auc, observed.roc_auc),
+        "null_ba_mean": float(null_ba.mean()),
+        "null_ba_95": float(np.quantile(null_ba, 0.95)),
+        "null_auc_mean": float(null_auc.mean()),
+        "null_auc_95": float(np.quantile(null_auc, 0.95)),
+        "null_ba": null_ba,
+        "null_auc": null_auc,
+    }
+
+
+def feature_report(X: np.ndarray, y: np.ndarray, names: list[str]) -> pd.DataFrame:
+    """Per-feature group difference and model weights. Use one row per subject.
+
+    cohen_d and the Mann-Whitney p/q values (q = Benjamini-Hochberg) describe
+    each feature on its own; logreg_coef and rf_importance come from models fit
+    on all subjects, so they describe the fit, not out-of-sample usefulness.
+    """
+    from scipy.stats import false_discovery_control, mannwhitneyu
+
+    # A feature needs at least two values in each group; the rest are left out.
+    n_pos = np.sum(~np.isnan(X[y == 1]), axis=0)
+    n_neg = np.sum(~np.isnan(X[y == 0]), axis=0)
+    usable = (n_pos >= 2) & (n_neg >= 2)
+    X, names = X[:, usable], [n for n, ok in zip(names, usable) if ok]
+    n_pos, n_neg = n_pos[usable], n_neg[usable]
+    pos, neg = X[y == 1], X[y == 0]
+    pooled = np.sqrt(
+        ((n_pos - 1) * np.nanvar(pos, axis=0, ddof=1) + (n_neg - 1) * np.nanvar(neg, axis=0, ddof=1))
+        / (n_pos + n_neg - 2)
+    )
+    cohen_d = (np.nanmean(pos, axis=0) - np.nanmean(neg, axis=0)) / pooled
+    p_values = np.array(
+        [mannwhitneyu(a[~np.isnan(a)], b[~np.isnan(b)]).pvalue for a, b in zip(pos.T, neg.T)]
+    )
+    logreg, _ = make_pipeline("logreg")
+    forest, _ = make_pipeline("rf")
+    report = pd.DataFrame(
+        {
+            "feature": names,
+            "set": [feature_set(n) for n in names],
+            "cohen_d": cohen_d,
+            "p_value": p_values,
+            "q_value": false_discovery_control(p_values),
+            "logreg_coef": logreg.fit(X, y)["clf"].coef_[0],
+            "rf_importance": forest.fit(X, y)["clf"].feature_importances_,
+        }
+    )
+    return report.sort_values("p_value").reset_index(drop=True)
 
 
 def run_experiment(
@@ -134,18 +242,41 @@ def run_experiment(
     pca: int | None = None,
     tune: bool = True,
     n_permutations: int = 0,
+    average_subjects: bool = False,
+    cap: str = "all",
+    feature_sets: list[str] | None = None,
+    max_rows_per_subject: int | None = None,
+    n_jobs: int = 1,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Run several models on one task. Returns (summary, per-subject predictions)."""
-    X, y, groups, _ = build_dataset(features, participants, task, condition)
+    """Run several models on one task. Returns (summary, per-subject predictions).
+
+    With ``n_permutations`` the summary also gets p-values and the mean and
+    95th percentile of the shuffled-label scores, from the same (tuned or
+    untuned) procedure as the reported score.
+    """
+    X, y, groups, names = build_dataset(
+        features, participants, task, condition, average_subjects, cap,
+        feature_sets, max_rows_per_subject,
+    )  # fmt: skip
+    if average_subjects:
+        rows = "subject"
+    else:
+        rows = "epoch" if "epoch" in features.columns else "recording"
     summary, predictions = [], []
     for name in models:
         pipeline, grid = make_pipeline(name, pca=pca)
-        result = loso_cv(pipeline, X, y, groups, grid if tune else None)
+        grid = grid if tune else None
+        result = loso_cv(pipeline, X, y, groups, grid)
         row = {
             "task": task,
             "condition": condition,
             "model": name,
+            "tuned": tune,
             "pca": pca or 0,
+            "rows": rows,
+            "cap": cap,
+            "features": "+".join(feature_sets) if feature_sets else "all",
+            "n_features": len(names),
             "n_subjects": len(result.y_true),
             "n_positive": int(result.y_true.sum()),
             "balanced_accuracy": result.balanced_accuracy,
@@ -153,7 +284,11 @@ def run_experiment(
             "majority_accuracy": result.chance_accuracy,
         }
         if n_permutations:
-            row["p_value"], _ = permutation_test(pipeline, X, y, groups, n_permutations)
+            null = permutation_test(
+                pipeline, X, y, groups, n_permutations, grid, observed=result, n_jobs=n_jobs
+            )
+            row["n_permutations"] = n_permutations
+            row.update({k: v for k, v in null.items() if not isinstance(v, np.ndarray)})
         summary.append(row)
         predictions.append(
             pd.DataFrame(

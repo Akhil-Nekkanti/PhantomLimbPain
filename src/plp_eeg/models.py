@@ -61,6 +61,29 @@ class TorchMLP(ClassifierMixin, BaseEstimator):
         return self.classes_[(self.predict_proba(X)[:, 1] >= 0.5).astype(int)]
 
 
+class CappedPCA(PCA):
+    """PCA that asks for at most as many components as the data it is fit on allows.
+
+    Inner tuning folds are smaller than the outer training fold, so a fixed
+    ``n_components`` can exceed what a fold supports; this caps it per fit.
+    """
+
+    def fit(self, X, y=None):
+        self._fit_capped(X)
+        return self
+
+    def fit_transform(self, X, y=None):
+        return self._fit_capped(X)
+
+    def _fit_capped(self, X):
+        wanted = self.n_components
+        self.n_components = min(wanted, X.shape[0] - 1, X.shape[1])
+        try:
+            return super().fit_transform(X)
+        finally:
+            self.n_components = wanted
+
+
 def torch_available() -> bool:
     try:
         import torch  # noqa: F401
@@ -101,6 +124,6 @@ def make_pipeline(name: str, pca: int | None = None) -> tuple[Pipeline, dict]:
     clf, grid = _registry()[name]
     steps = [("impute", SimpleImputer(strategy="median")), ("scale", StandardScaler())]
     if pca:
-        steps.append(("pca", PCA(n_components=pca, random_state=SEED)))
+        steps.append(("pca", CappedPCA(n_components=pca, random_state=SEED)))
     steps.append(("clf", clf))
     return Pipeline(steps), grid
